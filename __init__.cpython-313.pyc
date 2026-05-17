@@ -1,0 +1,78 @@
+from __future__ import annotations
+
+from pathlib import Path
+import json
+import cv2
+import numpy as np
+from PIL import Image
+
+from .datatypes import Detection
+from .utils import pil_to_cv2
+
+
+class BaseDetector:
+    def detect(self, image: Image.Image) -> list[Detection]:
+        raise NotImplementedError
+
+
+class OpenCVDefectDetector(BaseDetector):
+    """Lightweight classical detector for demo/prototyping.
+
+    It detects visually salient small abnormal regions using blur, gradient, and contour extraction.
+    Replace this class with your trained object detector or segmentation model for production.
+    """
+
+    def __init__(self, min_area: int = 20, max_area_ratio: float = 0.20):
+        self.min_area = min_area
+        self.max_area_ratio = max_area_ratio
+
+    def detect(self, image: Image.Image) -> list[Detection]:
+        bgr = pil_to_cv2(image)
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape[:2]
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+        grad_x = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
+        grad_y = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3)
+        mag = cv2.magnitude(grad_x, grad_y)
+        mag = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        _, th = cv2.threshold(mag, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        kernel = np.ones((3, 3), np.uint8)
+        th = cv2.morphologyEx(th, cv2.MORPH_OPEN, kernel, iterations=1)
+        contours, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        detections: list[Detection] = []
+        image_area = float(w * h)
+        for cnt in contours:
+            area = float(cv2.contourArea(cnt))
+            if area < self.min_area or area > image_area * self.max_area_ratio:
+                continue
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            aspect = max(bw, bh) / max(1, min(bw, bh))
+            label = "scratch" if aspect > 3.0 else "particle"
+            score = min(0.95, 0.35 + (area / max(1.0, image_area * 0.01)))
+            detections.append(
+                Detection(label=label, score=float(score), bbox=[x, y, x + bw, y + bh], area=area, source="opencv")
+            )
+        detections.sort(key=lambda d: d.score, reverse=True)
+        return detections[:50]
+
+
+class JsonCVOutputDetector(BaseDetector):
+    """Reads detections produced by an external CV system."""
+
+    def __init__(self, json_path: str | Path):
+        self.json_path = Path(json_path)
+
+    def detect(self, image: Image.Image) -> list[Detection]:
+        raw = json.loads(self.json_path.read_text(encoding="utf-8"))
+        return [Detection(**item, source=item.get("source", "external_cv")) for item in raw]
+
+
+def build_detector(mode: str = "opencv", cv_output_json: str | None = None) -> BaseDetector:
+    if mode == "json":
+        if not cv_output_json:
+            raise ValueError("detector_mode='json' requires inspection.cv_output_json")
+        return JsonCVOutputDetector(cv_output_json)
+    if mode == "opencv":
+        return OpenCVDefectDetector()
+    raise ValueError(f"Unsupported detector mode: {mode}")

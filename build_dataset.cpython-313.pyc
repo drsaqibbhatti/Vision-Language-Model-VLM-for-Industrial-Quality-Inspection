@@ -1,0 +1,33 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from src.industrial_vlm_inspection.pipeline import IndustrialVLMPipeline
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run industrial VLM inspection on one image.")
+    parser.add_argument("--image", required=True, help="Path to input image")
+    parser.add_argument("--question", default=None, help="Optional natural language inspection question")
+    parser.add_argument("--config", default="configs/config.yaml")
+    parser.add_argument("--output", default=None, help="Optional JSON output path")
+    args = parser.parse_args()
+
+    pipeline = IndustrialVLMPipeline.from_config_file(args.config)
+    result = pipeline.inspect_image(args.image, args.question)
+    payload = result.model_dump()
+    text = json.dumps(payload, indent=2, ensure_ascii=False)
+    print(text)
+    if args.output:
+        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output).write_text(text, encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

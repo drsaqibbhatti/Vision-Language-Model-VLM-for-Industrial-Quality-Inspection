@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+from pathlib import Path
+from PIL import Image
+import time
+
+from .config import AppConfig, load_config
+from .datatypes import InspectionResult
+from .detector import build_detector
+from .clip_classifier import CLIPDefectClassifier
+from .llava_vqa import LlavaVQA
+from .reasoning import summarize_defects, make_final_answer, make_recommendation
+from .utils import load_image_rgb
+
+
+class IndustrialVLMPipeline:
+    def __init__(self, config: AppConfig):
+        self.config = config
+        self.detector = build_detector(config.inspection.detector_mode, config.inspection.cv_output_json)
+        self.clip = CLIPDefectClassifier(
+            model_name=config.models.clip_model_name,
+            labels=config.inspection.defect_labels,
+            checkpoint=config.models.clip_checkpoint,
+            device=config.runtime.device,
+        )
+        self.vqa = None
+        if config.models.use_llava:
+            self.vqa = LlavaVQA(
+                model_name=config.models.llava_model_name,
+                device=config.runtime.device,
+                dtype=config.runtime.dtype,
+                use_4bit=config.models.use_4bit,
+            )
+
+    @classmethod
+    def from_config_file(cls, path: str | Path = "configs/config.yaml") -> "IndustrialVLMPipeline":
+        return cls(load_config(path))
+
+    def inspect_image(self, image_path: str | Path, question: str | None = None) -> InspectionResult:
+        image_path = Path(image_path)
+        image = load_image_rgb(image_path)
+        return self.inspect_pil(image=image, image_name=image_path.name, question=question)
+
+    def inspect_pil(self, image: Image.Image, image_name: str = "uploaded_image", question: str | None = None) -> InspectionResult:
+        t0 = time.time()
+        detections = self.detector.detect(image)
+        clip_predictions = self.clip.classify(image)
+        vqa_answer = None
+        if self.vqa is not None and question:
+            vqa_answer = self.vqa.answer(image, question)
+        summary = summarize_defects(
+            image=image,
+            detections=detections,
+            clip_predictions=clip_predictions,
+            threshold=self.config.inspection.confidence_threshold,
+        )
+        final_answer = make_final_answer(question, summary, vqa_answer)
+        recommendation = make_recommendation(summary, self.config.inspection.confidence_threshold)
+        return InspectionResult(
+            image_name=image_name,
+            question=question,
+            final_answer=final_answer,
+            defect_summary=summary,
+            detections=detections,
+            clip_predictions=clip_predictions,
+            vqa_answer=vqa_answer,
+            recommendation=recommendation,
+            metadata={"latency_ms": round((time.time() - t0) * 1000, 2)},
+        )

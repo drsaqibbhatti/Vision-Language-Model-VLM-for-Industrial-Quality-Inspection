@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+from PIL import Image
+from .datatypes import Detection, CLIPPrediction, DefectSummary
+from .utils import bbox_location_words
+
+
+def summarize_defects(
+    image: Image.Image,
+    detections: list[Detection],
+    clip_predictions: list[CLIPPrediction],
+    threshold: float,
+) -> DefectSummary:
+    width, height = image.size
+    strong_detections = [d for d in detections if d.score >= threshold]
+    top_clip = clip_predictions[0] if clip_predictions else None
+    detected_labels = [d.label for d in strong_detections]
+
+    if strong_detections:
+        top_label = strong_detections[0].label
+        confidence = strong_detections[0].score
+        is_defective = top_label.lower() != "normal"
+    elif top_clip:
+        top_label = top_clip.label
+        confidence = top_clip.score
+        is_defective = top_label.lower() != "normal" and confidence >= threshold
+    else:
+        top_label = "unknown"
+        confidence = 0.0
+        is_defective = False
+
+    locations = [bbox_location_words(d.bbox, width, height) for d in strong_detections]
+    if not locations and is_defective:
+        locations = ["location not localized"]
+
+    return DefectSummary(
+        is_defective=is_defective,
+        top_label=top_label,
+        confidence=float(confidence),
+        count=len(strong_detections),
+        locations=locations,
+    )
+
+
+def make_final_answer(question: str | None, summary: DefectSummary, vqa_answer: str | None) -> str:
+    if vqa_answer:
+        return vqa_answer
+    defect_phrase = f"{summary.top_label} defect" if summary.top_label != "normal" else "no major defect"
+    if question:
+        if summary.is_defective:
+            loc = ", ".join(summary.locations) if summary.locations else "the inspected region"
+            return f"Yes. The image likely contains a {defect_phrase} at {loc} with confidence {summary.confidence:.2f}."
+        return f"No clear defect is confirmed. The top result is {summary.top_label} with confidence {summary.confidence:.2f}."
+    if summary.is_defective:
+        loc = ", ".join(summary.locations) if summary.locations else "the inspected region"
+        return f"Defect detected: {defect_phrase} at {loc} with confidence {summary.confidence:.2f}."
+    return f"No major defect detected. Top class: {summary.top_label}, confidence {summary.confidence:.2f}."
+
+
+def make_recommendation(summary: DefectSummary, threshold: float) -> str:
+    if summary.is_defective and summary.confidence >= threshold:
+        return "FAIL: send to review station."
+    if summary.is_defective:
+        return "REVIEW: low-confidence defect, request human confirmation."
+    return "PASS: no actionable defect found."

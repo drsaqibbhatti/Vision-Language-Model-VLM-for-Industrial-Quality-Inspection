@@ -1,0 +1,50 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from PIL import Image
+import torch
+from transformers import CLIPModel, CLIPProcessor
+
+from .datatypes import CLIPPrediction
+from .config import resolve_device
+
+
+@dataclass
+class PromptTemplate:
+    label: str
+    prompt: str
+
+
+def default_defect_prompts(labels: list[str]) -> list[PromptTemplate]:
+    prompts: list[PromptTemplate] = []
+    for label in labels:
+        if label.lower() == "normal":
+            text = "a clean industrial inspection image with no visible defect"
+        else:
+            text = f"an industrial inspection image showing a {label} defect"
+        prompts.append(PromptTemplate(label=label, prompt=text))
+    return prompts
+
+
+class CLIPDefectClassifier:
+    def __init__(self, model_name: str, labels: list[str], checkpoint: str | None = None, device: str = "auto"):
+        self.device = resolve_device(device)
+        load_name = checkpoint or model_name
+        self.processor = CLIPProcessor.from_pretrained(load_name)
+        self.model = CLIPModel.from_pretrained(load_name).to(self.device)
+        self.model.eval()
+        self.prompts = default_defect_prompts(labels)
+
+    @torch.inference_mode()
+    def classify(self, image: Image.Image, top_k: int = 5) -> list[CLIPPrediction]:
+        texts = [p.prompt for p in self.prompts]
+        inputs = self.processor(text=texts, images=image, return_tensors="pt", padding=True).to(self.device)
+        outputs = self.model(**inputs)
+        probs = outputs.logits_per_image.softmax(dim=1)[0]
+        k = min(top_k, len(texts))
+        values, indices = torch.topk(probs, k=k)
+        results: list[CLIPPrediction] = []
+        for value, idx in zip(values.tolist(), indices.tolist()):
+            template = self.prompts[idx]
+            results.append(CLIPPrediction(label=template.label, prompt=template.prompt, score=float(value)))
+        return results
